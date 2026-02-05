@@ -1,98 +1,76 @@
-"""Traditional RAG Pipeline using LangChain, OpenAI, and FAISS."""
+"""
+Traditional RAG Pipeline
+Groq LLM + HuggingFace embeddings + FAISS vector store.
+"""
 
 import os
 import time
 from typing import List, Dict, Any
-from pathlib import Path
 
-from langchain_openai import OpenAIEmbeddings, ChatOpenAI
+from groq import Groq
+from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_community.vectorstores import FAISS
-from langchain.text_splitter import RecursiveCharacterTextSplitter
-from langchain.chains import RetrievalQA
+from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain.docstore.document import Document
-from langchain.prompts import PromptTemplate
 
 
 class TraditionalRAG:
-    """Traditional RAG system using vector similarity search."""
+    """Traditional Retrieval-Augmented Generation system."""
 
     def __init__(
         self,
-        openai_api_key: str,
-        model_name: str = "gpt-4-turbo-preview",
-        embedding_model: str = "text-embedding-3-small",
+        model_name: str = "llama3-70b-8192",
+        embedding_model: str = "sentence-transformers/all-MiniLM-L6-v2",
         chunk_size: int = 1000,
         chunk_overlap: int = 200
     ):
-        """
-        Initialize Traditional RAG system.
 
-        Args:
-            openai_api_key: OpenAI API key
-            model_name: LLM model to use
-            embedding_model: Embedding model to use
-            chunk_size: Size of text chunks
-            chunk_overlap: Overlap between chunks
-        """
-        self.openai_api_key = openai_api_key
         self.model_name = model_name
-        self.embedding_model = embedding_model
-        self.chunk_size = chunk_size
-        self.chunk_overlap = chunk_overlap
+        self.vectorstore = None
 
-        # Initialize components
-        self.embeddings = OpenAIEmbeddings(
-            model=embedding_model,
-            api_key=openai_api_key
+        # Validate Groq API key
+        groq_key = os.getenv("GROQ_API_KEY")
+        if not groq_key:
+            raise ValueError("Missing GROQ_API_KEY in .env file")
+
+        self.groq_client = Groq(api_key=groq_key)
+
+        # Embeddings (local HuggingFace)
+        self.embeddings = HuggingFaceEmbeddings(
+            model_name=embedding_model
         )
 
-        self.llm = ChatOpenAI(
-            model=model_name,
-            temperature=0,
-            api_key=openai_api_key
-        )
-
+        # Text splitter
         self.text_splitter = RecursiveCharacterTextSplitter(
             chunk_size=chunk_size,
             chunk_overlap=chunk_overlap,
             separators=["\n\n", "\n", " ", ""]
         )
 
-        self.vectorstore = None
-        self.qa_chain = None
+    # --------------------------------------------------
 
     def load_documents(self, file_path: str) -> List[Document]:
-        """
-        Load documents from file.
-
-        Args:
-            file_path: Path to the document file
-
-        Returns:
-            List of LangChain Documents
-        """
-        with open(file_path, 'r', encoding='utf-8') as f:
+        """Load and split documents."""
+        with open(file_path, "r", encoding="utf-8") as f:
             content = f.read()
 
-        # Split into chunks
         chunks = self.text_splitter.split_text(content)
 
-        # Create Document objects
         documents = [
-            Document(page_content=chunk, metadata={"source": file_path, "chunk_id": i})
+            Document(
+                page_content=chunk,
+                metadata={"source": file_path, "chunk_id": i}
+            )
             for i, chunk in enumerate(chunks)
         ]
 
         print(f"Loaded {len(documents)} chunks from {file_path}")
         return documents
 
-    def build_index(self, documents: List[Document]) -> None:
-        """
-        Build FAISS vector index from documents.
+    # --------------------------------------------------
 
-        Args:
-            documents: List of LangChain Documents
-        """
+    def build_index(self, documents: List[Document]) -> None:
+        """Build FAISS vector index."""
         print("Building FAISS index...")
         start_time = time.time()
 
@@ -101,106 +79,91 @@ class TraditionalRAG:
             embedding=self.embeddings
         )
 
-        build_time = time.time() - start_time
-        print(f"FAISS index built in {build_time:.2f} seconds")
+        print(f"FAISS index built in {time.time() - start_time:.2f}s")
 
-        # Create QA chain
-        self._create_qa_chain()
+    # --------------------------------------------------
 
-    def _create_qa_chain(self) -> None:
-        """Create the QA chain with custom prompt."""
-        prompt_template = """You are a helpful AI assistant answering questions about the CloudStore API documentation.
+    def generate_answer(self, prompt: str) -> str:
+        """Generate answer using Groq LLM."""
+        try:
+            response = self.groq_client.chat.completions.create(
+                model=self.model_name,
+                messages=[{"role": "user", "content": prompt}],
+                temperature=0
+            )
 
-Use the following pieces of context to answer the question at the end. If you don't know the answer based on the context, say so - don't make up information.
+            return response.choices[0].message.content
+
+        except Exception as e:
+            return f"LLM Error: {str(e)}"
+
+    # --------------------------------------------------
+
+    def query(self, question: str) -> Dict[str, Any]:
+        """Query RAG system."""
+
+        if not self.vectorstore:
+            raise ValueError("Index not built. Call build_index() first.")
+
+        print(f"\nQuery: {question}")
+        start_time = time.time()
+
+        # Retrieve relevant chunks
+        docs = self.vectorstore.similarity_search(question, k=4)
+        context = "\n\n".join(doc.page_content for doc in docs)
+
+        prompt = f"""
+You are a knowledgeable AI assistant.
+
+Answer ONLY from the provided context.
+If the answer is not present, say "Not found in context".
 
 Context:
 {context}
 
-Question: {question}
+Question:
+{question}
 
-Answer: """
+Answer:
+"""
 
-        PROMPT = PromptTemplate(
-            template=prompt_template,
-            input_variables=["context", "question"]
-        )
-
-        self.qa_chain = RetrievalQA.from_chain_type(
-            llm=self.llm,
-            chain_type="stuff",
-            retriever=self.vectorstore.as_retriever(search_kwargs={"k": 4}),
-            return_source_documents=True,
-            chain_type_kwargs={"prompt": PROMPT}
-        )
-
-    def query(self, question: str) -> Dict[str, Any]:
-        """
-        Query the RAG system.
-
-        Args:
-            question: User's question
-
-        Returns:
-            Dictionary with answer, source documents, and metrics
-        """
-        if not self.qa_chain:
-            raise ValueError("Index not built. Call build_index() first.")
-
-        print(f"\nQuerying Traditional RAG: {question}")
-        start_time = time.time()
-
-        # Execute query
-        result = self.qa_chain.invoke({"query": question})
+        answer = self.generate_answer(prompt)
 
         query_time = time.time() - start_time
 
-        # Extract results
-        answer = result['result']
-        source_docs = result['source_documents']
-
-        # Calculate metrics
-        num_tokens = len(answer.split())  # Rough estimate
-        num_chunks = len(source_docs)
-
         return {
             "answer": answer,
-            "source_documents": source_docs,
+            "source_documents": docs,
             "metrics": {
-                "query_time": query_time,
-                "num_source_chunks": num_chunks,
-                "answer_tokens": num_tokens,
+                "query_time": round(query_time, 2),
+                "num_source_chunks": len(docs),
+                "answer_tokens": len(answer.split()),
                 "retrieval_method": "vector_similarity"
             }
         }
 
-    def similarity_search(self, query: str, k: int = 4) -> List[Document]:
-        """
-        Perform similarity search without generation.
+    # --------------------------------------------------
 
-        Args:
-            query: Search query
-            k: Number of results
-
-        Returns:
-            List of similar documents
-        """
+    def similarity_search(self, query: str, k: int = 4):
+        """Retrieve similar documents only."""
         if not self.vectorstore:
-            raise ValueError("Index not built. Call build_index() first.")
+            raise ValueError("Index not built.")
 
         return self.vectorstore.similarity_search(query, k=k)
 
-    def save_index(self, path: str) -> None:
-        """Save FAISS index to disk."""
+    # --------------------------------------------------
+
+    def save_index(self, path: str):
+        """Save FAISS index."""
         if self.vectorstore:
             self.vectorstore.save_local(path)
-            print(f"Index saved to {path}")
+            print(f"Index saved → {path}")
 
-    def load_index(self, path: str) -> None:
-        """Load FAISS index from disk."""
+    def load_index(self, path: str):
+        """Load FAISS index."""
         self.vectorstore = FAISS.load_local(
             path,
             embeddings=self.embeddings,
             allow_dangerous_deserialization=True
         )
-        self._create_qa_chain()
-        print(f"Index loaded from {path}")
+        print(f"Index loaded ← {path}")
